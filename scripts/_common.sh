@@ -26,21 +26,21 @@ fi
 # based on the user's choice of forge.
 #
 # Handles case-insensitive matching: "github", "GitHub", "GITHUB" all work.
-# This fixes a long-standing bug where the original `if [ "$used_forge" = "GitHub" ]`
+# This fixes a long-standing bug where the original `if [ "${used_forge:-}" = "GitHub" ]`
 # never matched because the manifest stores the lowercase key "github".
 set_forge_variables() {
-    case "$used_forge" in
+    case "${used_forge:-}" in
         github|GitHub|GITHUB)
-            github_username="$forge_username"
-            github_token="$forge_token"
+            github_username="${forge_username:-}"
+            github_token="${forge_token:-}"
             gitlab_username="None"
             gitlab_token="None"
             ;;
         gitlab|GitLab|GITLAB)
             github_username="None"
             github_token="None"
-            gitlab_username="$forge_username"
-            gitlab_token="$forge_token"
+            gitlab_username="${forge_username:-}"
+            gitlab_token="${forge_token:-}"
             ;;
         "")
             # No forge configured — that's OK, user can configure later via web UI
@@ -58,7 +58,7 @@ set_forge_variables() {
 # Returns 0 (true) if the user selected GitHub as their forge, 1 (false) otherwise.
 # Case-insensitive — matches "github", "GitHub", "GITHUB".
 is_github_forge() {
-    case "$used_forge" in
+    case "${used_forge:-}" in
         github|GitHub|GITHUB) return 0 ;;
         *) return 1 ;;
     esac
@@ -90,23 +90,73 @@ get_openssl_libdir() {
     esac
 }
 
-# Generate the gunicorn environment file with auto-tuned worker/thread counts.
-# Default: 1 worker per CPU core (min 2), 4 threads per worker.
-# Users can override by editing $install_dir/gunicorn.env after install.
+# Create the gunicorn environment file on first use only, so that manual
+# tuning survives upgrades. Workers follow the CPU count, bounded to 2-4
+# because each Weblate worker uses a lot of memory.
 generate_gunicorn_env() {
-    local cpu_count workers threads
-    cpu_count="$(nproc 2>/dev/null || echo 2)"
-    [ "$cpu_count" -lt 2 ] && cpu_count=2
-    workers="$cpu_count"
-    threads=$((cpu_count * 4))
+    local env_file="$install_dir/gunicorn.env"
+    local workers
 
-    cat > "$install_dir/gunicorn.env" <<EOF
-GUNICORN_WORKERS=$workers
-GUNICORN_THREADS=$threads
-EOF
-    chown "$app:$app" "$install_dir/gunicorn.env"
-    chmod 600 "$install_dir/gunicorn.env"
-    ynh_print_info "Gunicorn auto-tuned: $workers workers × $threads threads"
+    if [ ! -f "$env_file" ]; then
+        workers="$(nproc 2>/dev/null || echo 2)"
+        if [ "$workers" -lt 2 ]; then workers=2; fi
+        if [ "$workers" -gt 4 ]; then workers=4; fi
+        printf 'GUNICORN_WORKERS=%s\nGUNICORN_THREADS=8\n' "$workers" > "$env_file"
+    fi
+
+    chown "$app:$app" "$env_file"
+    chmod 600 "$env_file"
+}
+
+# Set $key to the Django SECRET_KEY, keeping the existing one when there is one.
+load_secret_key() {
+    key="$(ynh_app_setting_get --key=secret_key)"
+    if [ -z "$key" ] && [ -f "$install_dir/settings.py" ]; then
+        key="$(sed -n 's/^SECRET_KEY = "\(.*\)"$/\1/p' "$install_dir/settings.py" | head -n1)"
+    fi
+    if [ -z "$key" ]; then
+        key="$(ynh_string_random --length=50)"
+    fi
+    ynh_app_setting_set --key=secret_key --value="$key"
+}
+
+# Create the virtual environment and install Weblate with its dependencies.
+# Optional argument: a "pip freeze" file to install from.
+install_weblate_venv() {
+    local requirements="${1:-}"
+    local pip="$install_dir/venv/bin/pip"
+    local openssl_prefix
+    openssl_prefix="$(get_openssl_libdir)/"
+
+    pushd "$install_dir" || ynh_die "Cannot enter $install_dir"
+        ynh_exec_as_app python3 -m venv "$install_dir/venv"
+        ynh_hide_warnings ynh_exec_as_app "$pip" install --no-cache-dir --upgrade pip setuptools wheel pkgconfig gunicorn
+
+        if [ -n "$requirements" ] && [ -f "$requirements" ]; then
+            ynh_hide_warnings ynh_exec_as_app BORG_OPENSSL_PREFIX="$openssl_prefix" "$pip" install --no-cache-dir -r "$requirements"
+            ynh_hide_warnings ynh_exec_as_app "$pip" install --no-cache-dir --force-reinstall --no-deps --no-binary :all: cffi
+        else
+            # Workaround for https://github.com/WeblateOrg/weblate/issues/17573
+            ynh_hide_warnings ynh_exec_as_app "$pip" install --no-cache-dir --upgrade django-otp==1.6.3
+            # PyGObject >= 3.51 needs girepository-2.0, missing on Debian 12
+            ynh_hide_warnings ynh_exec_as_app "$pip" install --no-cache-dir --upgrade pip PyGObject==3.50.0
+            # https://docs.weblate.org/en/weblate-4.11/admin/install/venv-debian.html#python-modules
+            ynh_hide_warnings ynh_exec_as_app "$pip" install --no-cache-dir --force-reinstall --no-binary :all: cffi
+            ynh_hide_warnings ynh_exec_as_app BORG_OPENSSL_PREFIX="$openssl_prefix" "$pip" install --no-cache-dir Weblate=="$(ynh_app_upstream_version)"
+            ynh_hide_warnings ynh_exec_as_app "$pip" install --no-cache-dir psycopg2-binary ruamel.yaml aeidon phply boto3 google openai
+            ynh_hide_warnings ynh_exec_as_app "$pip" install --no-cache-dir django_sendmail_backend
+        fi
+
+        ynh_exec_as_app "$pip" freeze > "$install_dir/venv_requirements.txt"
+        ynh_safe_rm "$install_dir/.cache/pip"
+    popd || ynh_die "Cannot leave $install_dir"
+}
+
+# Write the hub configuration used for GitHub pull requests.
+configure_hub() {
+    mkdir -p "$install_dir/.config"
+    ynh_config_add --template="hub_config" --destination="$install_dir/.config/hub"
+    echo 'eval "$(hub alias -s /bin/bash)"' > "$install_dir/.bashrc"
 }
 
 # Create a dedicated systemd socket config
