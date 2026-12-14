@@ -8,17 +8,20 @@ source /usr/share/yunohost/helpers
 #=================================================
 ynh_script_progression "Restoring the app main directory..."
 
-# Restore user data, settings, and config files — NOT the venv itself.
-# The venv is recreated below from the saved pip freeze (or fresh install if missing).
-# This saves ~1GB on every backup archive.
+# Restore user data, settings and config files. The venv is recreated below.
 ynh_restore "$install_dir/data"
 ynh_restore "$install_dir/settings.py"
 ynh_restore "$install_dir/local_settings.py"
 ynh_restore "$install_dir/celery-weblate"
-ynh_restore "$install_dir/gunicorn.env" 2>/dev/null || true
-ynh_restore "$install_dir/venv_requirements.txt" 2>/dev/null || true
-ynh_restore "$install_dir/.config" 2>/dev/null || true
-ynh_restore "$install_dir/.bashrc" 2>/dev/null || true
+
+# Optional files: only restore the ones present in the archive
+for file in gunicorn.env venv_requirements.txt .config .bashrc; do
+    if [ -e "$YNH_CWD$install_dir/$file" ]; then
+        ynh_restore "$install_dir/$file"
+    fi
+done
+
+mkdir -p "$install_dir/avatar-cache"
 
 chmod 750 "$install_dir"
 chmod -R o-rwx "$install_dir"
@@ -31,34 +34,14 @@ chown -R "$app:www-data" "$install_dir/data"
 #=================================================
 ynh_script_progression "Recreating the Python virtual environment..."
 
-borg_openssl_prefix="$(get_openssl_libdir)"
-
-ynh_exec_as_app python3 -m venv "$install_dir/venv"
-ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir --upgrade pip setuptools wheel pkgconfig gunicorn
-
-if [ -f "$install_dir/venv_requirements.txt" ]; then
-    # Fast path: restore from saved pip freeze (~30 seconds)
-    ynh_print_info "Recreating venv from saved package list..."
-    ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir -r "$install_dir/venv_requirements.txt"
-else
-    # Slow path: fresh install (no saved requirements — e.g. backup from older version)
-    ynh_print_info "Saved package list not found — performing full pip install..."
-    ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir --upgrade pip PyGObject==3.50.0
-    ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir --force-reinstall --no-binary :all: cffi
-    ynh_hide_warnings ynh_exec_as_app BORG_OPENSSL_PREFIX="$borg_openssl_prefix/" "$install_dir/venv/bin/pip" install --no-cache-dir Weblate=="$(ynh_app_upstream_version)"
-    ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir psycopg2-binary ruamel.yaml aeidon phply boto3 google openai
-    ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir django_sendmail_backend
-fi
+install_weblate_venv "$install_dir/venv_requirements.txt"
 
 # Link settings.py into the venv so Weblate can find it
 ln -sf "$install_dir/settings.py" "$install_dir/venv/lib/$weblate_pypath/site-packages/weblate/settings.py"
 touch "$install_dir/local_settings.py"
 ln -sf "$install_dir/local_settings.py" "$install_dir/venv/lib/$weblate_pypath/site-packages/weblate/local_settings.py"
 
-# Regenerate gunicorn env if missing (in case CPU count changed since backup)
-if [ ! -f "$install_dir/gunicorn.env" ]; then
-    generate_gunicorn_env
-fi
+generate_gunicorn_env
 
 #=================================================
 # RESTORE THE NGINX CONFIGURATION
@@ -98,6 +81,8 @@ systemctl enable "$app-celery" --quiet
 ynh_script_progression "Restoring the logrotate configuration..."
 
 mkdir -p "/var/log/$app"
+chown -R "$app:$app" "/var/log/$app"
+chmod 750 "/var/log/$app"
 ynh_restore "/etc/logrotate.d/$app"
 
 #=================================================
@@ -105,8 +90,8 @@ ynh_restore "/etc/logrotate.d/$app"
 #=================================================
 ynh_script_progression "Integrating service in YunoHost..."
 
-yunohost service add "$app" --log="/var/log/$app/weblate.log"
-yunohost service add "$app-celery" --log="/var/log/$app/weblate-celery-w1.log"
+yunohost service add "$app" --log="/var/log/$app/$app.log"
+yunohost service add "$app-celery" --log="/var/log/$app/weblate-celery-celery.log"
 
 #=================================================
 # START SYSTEMD SERVICE
@@ -116,8 +101,8 @@ ynh_script_progression "Starting $app's systemd service..."
 # Start the socket first — the gunicorn service declares `Requires=$app.socket`
 # and binds to /run/$app.sock. Without an active socket, the service start fails.
 ynh_systemctl --service="$app.socket" --action="start"
-ynh_systemctl --service="$app" --action="start" --log_path="/var/log/$app/weblate.log" # --wait_until="spawned uWSGI"
-ynh_systemctl --service="$app-celery" --action="start" --log_path="/var/log/$app/weblate-celery.log"
+ynh_systemctl --service="$app" --action="start" --log_path="/var/log/$app/$app.log" # --wait_until="spawned uWSGI"
+ynh_systemctl --service="$app-celery" --action="start" --log_path="systemd"
 
 #=================================================
 # RELOAD NGINX
