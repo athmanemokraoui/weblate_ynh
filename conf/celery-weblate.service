@@ -1,6 +1,9 @@
 [Unit]
 Description=Celery Service (__APP__)
-After=network.target
+After=network.target redis-server.service postgresql.service
+Wants=redis-server.service postgresql.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=forking
@@ -10,7 +13,10 @@ EnvironmentFile=__INSTALL_DIR__/celery-weblate
 WorkingDirectory=__INSTALL_DIR__/
 RuntimeDirectory=__APP__
 RuntimeDirectoryPreserve=restart
-LogsDirectory=celery
+LogsDirectory=__APP__
+LogsDirectoryMode=0750
+# "+" runs as root: repair log files left with a wrong owner
+ExecStartPre=+/bin/chown -R __APP__:__APP__ /var/log/__APP__
 LimitNOFILE=65536
 ExecStart=/bin/sh -c '${CELERY_BIN} multi start ${CELERYD_NODES} \
   -A ${CELERY_APP} --pidfile=${CELERYD_PID_FILE} \
@@ -21,11 +27,9 @@ ExecReload=/bin/sh -c '${CELERY_BIN} multi restart ${CELERYD_NODES} \
   -A ${CELERY_APP} --pidfile=${CELERYD_PID_FILE} \
   --logfile=${CELERYD_LOG_FILE} --loglevel=${CELERYD_LOG_LEVEL} ${CELERYD_OPTS}'
 
-# Restart hardening: auto-restart on failure with rate limiting.
+# Restart automatically on failure
 Restart=on-failure
 RestartSec=10s
-StartLimitIntervalSec=120
-StartLimitBurst=5
 
 [Install]
 WantedBy=multi-user.target
