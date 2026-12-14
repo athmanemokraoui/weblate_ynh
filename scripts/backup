@@ -26,12 +26,13 @@ ynh_backup "$install_dir/data"
 ynh_backup "$install_dir/settings.py"
 ynh_backup "$install_dir/local_settings.py"
 ynh_backup "$install_dir/celery-weblate"
-ynh_backup "$install_dir/gunicorn.env"
-ynh_backup "$install_dir/venv_requirements.txt"
 
-# Hub config (only present if user chose GitHub during install)
-ynh_backup "$install_dir/.config" 2>/dev/null || true
-ynh_backup "$install_dir/.bashrc" 2>/dev/null || true
+# Optional files: hub config only exists for GitHub users
+for file in gunicorn.env venv_requirements.txt .config .bashrc; do
+    if [ -e "$install_dir/$file" ]; then
+        ynh_backup "$install_dir/$file"
+    fi
+done
 
 #=================================================
 # SYSTEM CONFIGURATION
