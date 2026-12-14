@@ -1,7 +1,9 @@
 [Unit]
 Description=__APP__ gunicorn daemon
 Requires=__APP__.socket
-After=network.target
+After=network.target redis-server.service postgresql.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 User=__APP__
@@ -27,12 +29,9 @@ ExecStart=__INSTALL_DIR__/venv/bin/gunicorn \
 
 LimitNOFILE=65536
 
-# Restart hardening: auto-restart on any failure, with rate limiting to prevent
-# crash loops from pegging CPU. Burst of 5 restarts within 60s stops the loop.
+# Restart automatically on any failure
 Restart=always
 RestartSec=5s
-StartLimitIntervalSec=60
-StartLimitBurst=5
 
 KillSignal=SIGQUIT
 Type=notify
