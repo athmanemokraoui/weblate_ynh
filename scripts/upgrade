@@ -9,7 +9,7 @@ source /usr/share/yunohost/helpers
 ynh_script_progression "Loading installation settings..."
 
 admin_mail=$(ynh_user_get_info --username="$admin" --key=mail)
-key=$(ynh_string_random --length=50)
+load_secret_key
 
 # Remove trailing "/" from the path
 path_no_slash=${path%/}
@@ -19,7 +19,7 @@ path_no_slash=${path%/}
 #=================================================
 ynh_script_progression "Stopping systemd services..."
 
-ynh_systemctl --service="$app" --action="stop" --log_path="/var/log/$app/weblate.log" # --wait_until="goodbye to uWSGI"
+ynh_systemctl --service="$app" --action="stop" --log_path="/var/log/$app/$app.log" # --wait_until="goodbye to uWSGI"
 ynh_systemctl --service="$app.socket" --action="stop"
 ynh_systemctl --service="$app-celery" --action="stop" --log_path="systemd"
 
@@ -61,7 +61,7 @@ then
 fi
 
 # If used_forge, forge_username, forge_token don't exist, create them
-if [ -z "$used_forge" ]; then
+if [ -z "${used_forge:-}" ]; then
         used_forge="github"
         forge_username=$(ynh_app_setting_get --key=github_account)
         forge_token=$(ynh_app_setting_get --key=github_token)
@@ -81,18 +81,10 @@ ynh_config_add_nginx
 #=================================================
 # CONFIGURE HUB
 #=================================================
-# NOTE: Case-insensitive match — handles "github", "GitHub", "GITHUB".
-# Fixes the long-standing bug where GitHub integration silently failed because
-# the manifest stores the lowercase key "github".
 if is_github_forge; then
-        ynh_script_progression "Configure hub..."
-
-        #mkdir "$install_dir/.config/"
-        ynh_config_add --template="hub_config" --destination="$install_dir/.config/hub"
-
-        cat <<EOF > "$install_dir/.bashrc"
-        eval "$(hub alias -s /bin/bash)"
-EOF
+    ynh_script_progression "Configure hub..."
+    set_forge_variables
+    configure_hub
 fi
 
 #=================================================
@@ -121,39 +113,10 @@ ynh_config_add_systemd --service="$app-celery" --template="celery-weblate.servic
 #=================================================
 ynh_script_progression "Install weblate using PIP..."
 
-# Architecture-aware OpenSSL libdir — used as BORG_OPENSSL_PREFIX so that
-# borgbackup's source build can find libssl on any Debian arch (amd64/arm64/armhf/...).
-borg_openssl_prefix="$(get_openssl_libdir)"
-
 # Remove old venv
-ynh_safe_rm "${install_dir}/venv"
+ynh_safe_rm "$install_dir/venv"
 
-pushd "$install_dir" || exit
-    # --no-cache-dir: avoids keeping downloaded wheels on disk (saves ~500MB peak usage
-    # during upgrade — important on small root partitions).
-    ynh_exec_as_app python3 -m venv "$install_dir/venv"
-    ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir --upgrade pip setuptools wheel pkgconfig gunicorn
-
-        # Workaround for PyGObject ≥3.51.0 which requires libgirepository-2.0 (only
-        # available in Debian 13 Trixie, NOT in Debian 12 Bookworm).
-        # Pin to 3.50.0 which still works with libgirepository-1.0.
-        # This pin MUST stay as long as we run on Bookworm.
-        # See: https://github.com/beeware/toga/issues/3143
-        ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir --upgrade pip PyGObject==3.50.0
-
-        # Read the "Note" section in https://docs.weblate.org/en/weblate-4.11/admin/install/venv-debian.html#python-modules
-    ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir --force-reinstall --no-binary :all: cffi
-
-        ynh_hide_warnings ynh_exec_as_app BORG_OPENSSL_PREFIX="$borg_openssl_prefix/" "$install_dir/venv/bin/pip" install --no-cache-dir Weblate=="$(ynh_app_upstream_version)"
-        ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir psycopg2-binary ruamel.yaml aeidon phply boto3 google openai
-
-        ynh_hide_warnings ynh_exec_as_app "$install_dir/venv/bin/pip" install --no-cache-dir django_sendmail_backend
-
-    # Refresh the saved package list — used by restore for fast venv recreation
-    ynh_exec_as_app "$install_dir/venv/bin/pip" freeze > "$install_dir/venv_requirements.txt"
-
-    ynh_safe_rm "$install_dir/.cache/pip"
-popd || exit
+install_weblate_venv
 
 #=================================================
 # MODIFY A CONFIG FILE
@@ -240,8 +203,8 @@ ynh_config_add_logrotate
 #=================================================
 ynh_script_progression "Integrating service in YunoHost..."
 
-yunohost service add "$app" --log="/var/log/$app/weblate.log"
-yunohost service add "$app-celery" --log="/var/log/$app/weblate-celery-w1.log"
+yunohost service add "$app" --log="/var/log/$app/$app.log"
+yunohost service add "$app-celery" --log="/var/log/$app/weblate-celery-celery.log"
 
 #=================================================
 # START SYSTEMD SERVICES
@@ -249,8 +212,8 @@ yunohost service add "$app-celery" --log="/var/log/$app/weblate-celery-w1.log"
 ynh_script_progression "Starting systemd services..."
 
 ynh_systemctl --service="$app.socket" --action="restart"
-ynh_systemctl --service="$app" --action="start" --log_path="/var/log/$app/weblate.log" # --wait_until="spawned uWSGI"
-ynh_systemctl --service="$app-celery" --action="start" --log_path="/var/log/$app/weblate-celery.log"
+ynh_systemctl --service="$app" --action="start" --log_path="/var/log/$app/$app.log" # --wait_until="spawned uWSGI"
+ynh_systemctl --service="$app-celery" --action="start" --log_path="systemd"
 
 #=================================================
 # END OF SCRIPT
